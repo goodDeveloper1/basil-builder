@@ -46,6 +46,10 @@ type BuildRequest struct {
 
 	// RegistryHost is the target registry (e.g. "registry.basil.internal:5000").
 	RegistryHost string
+
+	// LogWriter is where build logs will be streamed (optional).
+	// If nil, logs are written to stdout.
+	LogWriter io.Writer
 }
 
 // BuildResult is returned after a successful build.
@@ -100,7 +104,7 @@ func (s *Service) Build(ctx context.Context, req BuildRequest) (*BuildResult, er
 	if err != nil {
 		return nil, fmt.Errorf("parse Dockerfile stages: %w", err)
 	}
-	logf(buildID, "stages detected — template=%q  app=%q", st.Template, st.App)
+	logf(req.LogWriter, buildID, "stages detected — template=%q  app=%q", st.Template, st.App)
 
 	templateRef := fmt.Sprintf("%s/%s:%s-template", req.RegistryHost, req.AppName, req.Version)
 	appRef := fmt.Sprintf("%s/%s:%s", req.RegistryHost, req.AppName, req.Version)
@@ -114,7 +118,7 @@ func (s *Service) Build(ctx context.Context, req BuildRequest) (*BuildResult, er
 	}
 
 	// ── Step 2: build the template stage and push it as the checkpoint ─────────
-	logf(buildID, "── [1/2] building template stage  ref=%s", templateRef)
+	logf(req.LogWriter, buildID, "── [1/2] building template stage  ref=%s", templateRef)
 
 	if err := s.buildAndPush(ctx, buildAndPushOpts{
 		buildID:        buildID,
@@ -122,14 +126,15 @@ func (s *Service) Build(ctx context.Context, req BuildRequest) (*BuildResult, er
 		dockerfilePath: req.DockerfilePath,
 		targetStage:    st.Template,
 		imageRef:       templateRef,
+		logWriter:      req.LogWriter,
 	}); err != nil {
 		return nil, fmt.Errorf("template build failed: %w", err)
 	}
 
-	logf(buildID, "template checkpoint pushed → %s", templateRef)
+	logf(req.LogWriter, buildID, "template checkpoint pushed → %s", templateRef)
 
 	// ── Step 3: build the app stage (user code) on top of the template ─────────
-	logf(buildID, "── [2/2] building app stage  ref=%s", appRef)
+	logf(req.LogWriter, buildID, "── [2/2] building app stage  ref=%s", appRef)
 
 	if err := s.buildAndPush(ctx, buildAndPushOpts{
 		buildID:        buildID,
@@ -137,14 +142,15 @@ func (s *Service) Build(ctx context.Context, req BuildRequest) (*BuildResult, er
 		dockerfilePath: req.DockerfilePath,
 		targetStage:    st.App,
 		imageRef:       appRef,
+		logWriter:      req.LogWriter,
 	}); err != nil {
 		return nil, fmt.Errorf("app build failed: %w", err)
 	}
 
-	logf(buildID, "app image pushed → %s", appRef)
+	logf(req.LogWriter, buildID, "app image pushed → %s", appRef)
 
 	result.Duration = time.Since(start)
-	logf(buildID, "build complete  duration=%s", result.Duration)
+	logf(req.LogWriter, buildID, "build complete  duration=%s", result.Duration)
 
 	return result, nil
 }
@@ -208,8 +214,9 @@ type buildAndPushOpts struct {
 	buildID        string
 	contextDir     string
 	dockerfilePath string
-	targetStage    string // Dockerfile stage to build up to
-	imageRef       string // full registry reference to tag and push
+	targetStage    string    // Dockerfile stage to build up to
+	imageRef       string    // full registry reference to tag and push
+	logWriter      io.Writer // where to stream logs
 }
 
 func (s *Service) buildAndPush(ctx context.Context, opts buildAndPushOpts) error {
@@ -242,7 +249,7 @@ func (s *Service) buildAndPush(ctx context.Context, opts buildAndPushOpts) error
 	}
 	defer resp.Body.Close()
 
-	if err := streamJSON(resp.Body, opts.buildID, "build"); err != nil {
+	if err := streamJSON(resp.Body, opts.logWriter, opts.buildID, "build"); err != nil {
 		return err
 	}
 
@@ -252,7 +259,7 @@ func (s *Service) buildAndPush(ctx context.Context, opts buildAndPushOpts) error
 	}
 	defer pushResp.Close()
 
-	return streamJSON(pushResp, opts.buildID, "push")
+	return streamJSON(pushResp, opts.logWriter, opts.buildID, "push")
 }
 
 // ─── tarContext ───────────────────────────────────────────────────────────────
@@ -306,7 +313,7 @@ func tarContext(dir string) (io.Reader, error) {
 
 // streamJSON reads a Docker JSON event stream (build or push) and logs each
 // line. Returns an error if Docker reports an error inside the stream.
-func streamJSON(r io.Reader, buildID, phase string) error {
+func streamJSON(r io.Reader, w io.Writer, buildID, phase string) error {
 	dec := json.NewDecoder(r)
 	for {
 		var msg struct {
@@ -324,11 +331,15 @@ func streamJSON(r io.Reader, buildID, phase string) error {
 			return fmt.Errorf("docker %s error: %s", phase, msg.Error)
 		}
 		if line := strings.TrimRight(msg.Stream+msg.Status, "\n"); line != "" {
-			logf(buildID, "[%s] %s", phase, line)
+			logf(w, buildID, "[%s] %s", phase, line)
 		}
 	}
 }
 
-func logf(buildID, format string, args ...any) {
-	fmt.Printf("["+buildID+"] "+format+"\n", args...)
+func logf(w io.Writer, buildID, format string, args ...any) {
+	if w != nil {
+		fmt.Fprintf(w, "["+buildID+"] "+format+"\n", args...)
+	} else {
+		fmt.Printf("["+buildID+"] "+format+"\n", args...)
+	}
 }

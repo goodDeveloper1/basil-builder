@@ -51,7 +51,7 @@ When a developer deploys an application to Basil, they submit their source code 
 
 1. Unpacks the source zip into an isolated temporary workspace.
 2. Parses the Dockerfile to auto-discover the two required stage names.
-3. Builds the **template** stage (dependencies + framework preload) and pushes it to the registry as `<app>:template`. This image is cached and reused across future deployments — it only needs to be rebuilt when dependencies change.
+3. Builds the **template** stage (dependencies + framework preload) and pushes it to the registry as `<app>:<version>-template`. This image is cached and reused across future deployments — it only needs to be rebuilt when dependencies change.
 4. Builds the **app** stage (user code layered on top of the template) and pushes it as `<app>:<version>`. This is the image Workers pull and run.
 5. Cleans up the temporary workspace.
 6. Returns a JSON response with both image references and the total build duration.
@@ -108,10 +108,10 @@ USER admin
 This stage is pushed to the registry as:
 
 ```
-registry.<host>/<app>:template
+registry.<host>/<app>:<version>-template
 ```
 
-It is **not versioned** — it is always tagged `:template`. When Workers start a cold container from this image, they already have all dependencies installed and frameworks initialised. Subsequent deployments that don't change dependencies will reuse this cached image without rebuilding it.
+It is **versioned** — it is tagged `<version>-template`. When Workers start a cold container from this image, they already have all dependencies installed and frameworks initialised. Subsequent deployments that don't change dependencies will reuse this cached image without rebuilding it.
 
 ### Stage 2 — `app`
 
@@ -187,7 +187,7 @@ Where `<version>` is the semver string provided by the caller, or an auto-genera
   ┌─────────────────────────────────────────┐
   │ 4. Build template stage                 │
   │    docker build --target <template>     │
-  │    • Tag: registry/<app>:template       │
+  │    • Tag: registry/<app>:<version>-template       │
   │    • Tar entire context dir → daemon    │
   │    • Stream build output to stdout      │
   └───────────────────┬─────────────────────┘
@@ -195,7 +195,7 @@ Where `<version>` is the semver string provided by the caller, or an auto-genera
                       ▼
   ┌─────────────────────────────────────────┐
   │ 5. Push template image                  │
-  │    docker push registry/<app>:template  │
+  │    docker push registry/<app>:<version>-template  │
   └───────────────────┬─────────────────────┘
                       │
                       ▼
@@ -230,6 +230,12 @@ Where `<version>` is the semver string provided by the caller, or an auto-genera
 
 Accepts a `multipart/form-data` request.
 
+**Query Parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `stream` | boolean | `false` | If `true`, streams build logs in real-time using Server-Sent Events instead of returning JSON on completion. |
+
 **Fields**
 
 | Field | Type | Required | Description |
@@ -239,7 +245,7 @@ Accepts a `multipart/form-data` request.
 | `dockerfile` | file | ❌ | A Dockerfile following the Basil two-stage convention. If provided it overwrites any `Dockerfile` already present inside the source zip. |
 | `version` | string | ❌ | Semver string for this build, e.g. `2.1.0`. Defaults to a UTC timestamp (`YYYYMMDD-HHMMSS`) if omitted. |
 
-**Example Request**
+**Example Request (JSON Response)**
 
 ```bash
 curl -X POST http://localhost:8080/build \
@@ -249,17 +255,57 @@ curl -X POST http://localhost:8080/build \
   -F "dockerfile=@./Dockerfile"
 ```
 
-**Success Response — 200 OK**
+**Example Request (Streaming Logs)**
+
+```bash
+curl -X POST "http://localhost:8080/build?stream=true" \
+  -F "app=my-api" \
+  -F "version=1.0.0" \
+  -F "source=@./my-api.zip" \
+  -F "dockerfile=@./Dockerfile"
+```
+
+**Success Response — 200 OK (JSON)**
 
 ```json
 {
   "build_id":           "3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789",
   "app_name":           "my-api",
   "version":            "1.0.0",
-  "template_image_ref": "registry.basil.internal:5000/my-api:template",
+  "template_image_ref": "registry.basil.internal:5000/my-api:1.0.0-template",
   "app_image_ref":      "registry.basil.internal:5000/my-api:1.0.0",
   "duration_ms":        38420
 }
+```
+
+**Streaming Response (Server-Sent Events)**
+
+When `?stream=true` is used, the response is a stream of Server-Sent Events containing real-time build logs:
+
+```
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] stages detected — template=template  app=app
+
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] ── [1/2] building template stage  ref=registry.basil.internal:5000/my-api:1.0.0-template
+
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] [build] Step 1/5 : FROM node:20-slim AS template
+
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] [build] Step 2/5 : RUN npm install
+
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] template checkpoint pushed → registry.basil.internal:5000/my-api:1.0.0-template
+
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] ── [2/2] building app stage  ref=registry.basil.internal:5000/my-api:1.0.0
+
+event: log
+data: [3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789] [push] The push refers to repository [registry.basil.internal:5000/my-api]
+
+event: complete
+data: {"build_id":"3f8a1c2d-84e5-4b9a-a7f1-c2d3e4f56789","app_name":"my-api","version":"1.0.0","template_image_ref":"registry.basil.internal:5000/my-api:1.0.0-template","app_image_ref":"registry.basil.internal:5000/my-api:1.0.0","duration_ms":38420}
 ```
 
 | Field | Description |
@@ -388,7 +434,7 @@ Stateless reference-format helpers.
 | Symbol | Description |
 |---|---|
 | `Ref(host, app, version)` | Returns `host/app:version` |
-| `CheckpointRef(host, app, version)` | Returns `host/app:template` |
+| `CheckpointRef(host, app, version)` | Returns `host/app:<version>-template` |
 
 ---
 
@@ -546,10 +592,10 @@ Each build request gets its own temporary directory created with `os.MkdirTemp`.
 
 | Image | Tag | Purpose |
 |---|---|---|
-| `registry/<app>:template` | Always `:template` | Reusable dependency + framework layer. Rebuilt only when deps change. |
+| `registry/<app>:<version>-template` | Versioned with `-template` suffix | Reusable dependency + framework layer. Rebuilt only when deps change. |
 | `registry/<app>:<version>` | Semver or timestamp | Versioned runnable image. Workers pull this on cold-start. |
 
-The `:template` tag is intentionally stable and overwritten on each re-deploy of the template stage. The versioned app image is immutable once pushed.
+The `<version>-template` tag is versioned to ensure each app version gets its own template checkpoint. The versioned app image is immutable once pushed.
 
 ---
 

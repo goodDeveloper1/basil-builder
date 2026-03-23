@@ -41,6 +41,9 @@ func (h *Handler) Register(r *mux.Router) {
 //   app         – application name                            (required)
 //   version     – semver string                               (optional)
 //
+// Query parameters:
+//   stream      – if "true", streams build logs via Server-Sent Events (optional)
+//
 // The Dockerfile must declare exactly two named stages:
 //   FROM <base>     AS template   ← deps + framework preload  (checkpointed)
 //   FROM template   AS app        ← user code                 (versioned image)
@@ -57,7 +60,6 @@ type buildResponse struct {
 	DurationMs       int64  `json:"duration_ms"`
 }
 
-
 func (h *Handler) handleBuild(w http.ResponseWriter, r *http.Request) {
 	// Limit body size
 	r.Body = http.MaxBytesReader(w, r.Body, h.cfg.MaxUploadBytes)
@@ -66,6 +68,9 @@ func (h *Handler) handleBuild(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "failed to parse multipart form: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	// Check if streaming is requested
+	streamLogs := r.URL.Query().Get("stream") == "true"
 
 	appName := strings.TrimSpace(r.FormValue("app"))
 	if appName == "" {
@@ -121,15 +126,47 @@ func (h *Handler) handleBuild(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Run the build ─────────────────────────────────────────────────────────
+	var logWriter io.Writer
+	if streamLogs {
+		// Set up Server-Sent Events for streaming logs
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Cache-Control")
+
+		// Create a flusher to ensure logs are sent immediately
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			jsonError(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+
+		logWriter = &sseWriter{flusher: flusher, writer: w}
+	}
+
 	result, err := h.builder.Build(r.Context(), builder.BuildRequest{
 		AppName:        appName,
 		Version:        version,
 		ContextDir:     workDir,
 		DockerfilePath: dockerfilePath,
 		RegistryHost:   h.cfg.RegistryHost,
+		LogWriter:      logWriter,
 	})
 	if err != nil {
+		if streamLogs {
+			// Send error as SSE event
+			fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
+			return
+		}
 		jsonError(w, "build failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if streamLogs {
+		// Send completion event with build result
+		resultJSON, _ := json.Marshal(result)
+		fmt.Fprintf(w, "event: complete\ndata: %s\n\n", resultJSON)
 		return
 	}
 
@@ -226,7 +263,7 @@ func extractZip(r io.ReaderAt, dst string) error {
 
 // sizeReader wraps an io.ReaderAt and determines its size by seeking to the end.
 type sizeReader struct {
-	r    io.ReaderAt
+	r     io.ReaderAt
 	_size int64
 	known bool
 }
@@ -270,4 +307,18 @@ func (s *sizeReader) size() (int64, error) {
 	s._size = int64(len(data))
 	s.known = true
 	return s._size, nil
+}
+
+// sseWriter wraps an http.ResponseWriter to send logs as Server-Sent Events.
+type sseWriter struct {
+	flusher http.Flusher
+	writer  io.Writer
+}
+
+func (s *sseWriter) Write(p []byte) (n int, err error) {
+	// Convert log line to SSE format
+	line := strings.TrimRight(string(p), "\n")
+	fmt.Fprintf(s.writer, "event: log\ndata: %s\n\n", line)
+	s.flusher.Flush()
+	return len(p), nil
 }

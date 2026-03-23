@@ -254,7 +254,7 @@ func TestStreamJSON_LogsStreamLines(t *testing.T) {
 	input := `{"stream":"Step 1/3 : FROM node:20\n"}` + "\n" +
 		`{"stream":"Step 2/3 : RUN npm install\n"}` + "\n"
 
-	err := streamJSON(strings.NewReader(input), "test-id", "build")
+	err := streamJSON(strings.NewReader(input), nil, "test-id", "build")
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestStreamJSON_LogsStreamLines(t *testing.T) {
 func TestStreamJSON_ReturnsErrorOnDockerError(t *testing.T) {
 	input := `{"error":"failed to solve: process \" /bin/sh -c npm install\" returned non-zero code: 1"}`
 
-	err := streamJSON(strings.NewReader(input), "test-id", "build")
+	err := streamJSON(strings.NewReader(input), nil, "test-id", "build")
 	if err == nil {
 		t.Fatal("expected error from Docker build error message, got nil")
 	}
@@ -277,14 +277,14 @@ func TestStreamJSON_HandlesStatusField(t *testing.T) {
 	input := `{"status":"Pushing layer"}` + "\n" +
 		`{"status":"Layer already exists"}` + "\n"
 
-	err := streamJSON(strings.NewReader(input), "test-id", "push")
+	err := streamJSON(strings.NewReader(input), nil, "test-id", "push")
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
 
 func TestStreamJSON_EmptyStream_NoError(t *testing.T) {
-	err := streamJSON(strings.NewReader(""), "test-id", "build")
+	err := streamJSON(strings.NewReader(""), nil, "test-id", "build")
 	if err != nil {
 		t.Errorf("unexpected error on empty stream: %v", err)
 	}
